@@ -22,17 +22,20 @@ struct Config
     bool useInstancje2 = false;
 
     // Parametry wyboru ścieżki przez mrówkę
-    double trust = 1.0; // alpha - waga feromonu
-    double greed = 4.0; // beta  - waga widoczności (1 / dystans)
+    double trust = 1.0;        // alpha - waga feromonu (standard: 1.0)
+    double greed = 2.8;        // beta  - waga widoczności (zmniejszona z 4.0, by uniknąć przedwczesnej zbieżności)
+    int candidateListSize = 25; // liczba najbliższych sąsiadów branych pod uwagę w pierwszej kolejności
 
-    // Parametry kolonii i feromonów
-    int maxAnts = 30;              // maksymalna liczba mrówek (numAnts = min(numNodes, maxAnts))
-    int numIterations = 100;       // liczba iteracji algorytmu
-    double evaporationRate = 0.2;  // współczynnik parowania feromonu (0.0 - 1.0)
-    double initialPheromone = 1.0; // początkowy poziom feromonu na krawędziach
-    double minPheromone = 1e-6;    // minimalny poziom feromonu (zabezpieczenie przed wyzerowaniem)
-    double eliteWeight = 3.0;      // waga wzmocnienia najlepszej dotychczasowej trasy (0 = brak elityzmu)
-    double greedPhermone = 10.0;   // początkowy bonus feromonowy na trasie zachłannej
+    // Dostrojone parametry kolonii i feromonów
+    int maxAnts = 35;               // liczba mrówek w iteracji
+    int numIterations = 250;        // zwiększona liczba iteracji (dzięki listom kandydatów działa szybciej niż 100 przedtem)
+    double evaporationRate = 0.15;  // (0.0-1.0) wolniejsze parowanie pozwala na lepszą eksplorację
+    double initialPheromone = 1.0;  // początkowy poziom feromonu na krawędziach
+    double minPheromone = 0.01;     // dolny limit feromonu (MMAS)
+    double maxPheromone = 15.0;     // górny limit feromonu (MMAS)
+    double eliteWeight = 2.0;       // waga wzmocnienia najlepszej dotychczasowej trasy (0 = brak elityzmu)
+    double greedPheromone = 1.5;    // początkowy bonus feromonowy na trasie zachłannej (zamiast 10.0, które blokowało eksplorację)
+    bool use2Opt = true;            // lokalna optymalizacja 2-opt (usuwanie skrzyżowań tras)
 
     // Ustawienia plików i limitów
     int maxNodes = 1000; // pomijaj instancje powyżej tej liczby wierzchołków
@@ -61,13 +64,58 @@ struct Edge
     double weight = 0.0;    // przeliczona raz na iterację waga: (pheromonLevel^trust) * heuristic
 };
 
+// 2-opt: odwraca fragmenty trasy, jeśli skraca to całkowity dystans
+void twoOpt(vector<int> &path, double &tourLength, const vector<vector<Edge>> &edges)
+{
+    int n = static_cast<int>(path.size()) - 1; // ostatni element to powrót do startu
+    if (n < 4)
+        return;
+
+    bool improved = true;
+    while (improved)
+    {
+        improved = false;
+        for (int i = 0; i < n - 2; i++)
+        {
+            int a = path[i];
+            int b = path[i + 1];
+            double distAB = edges[a][b].distance;
+
+            for (int j = i + 2; j < n; j++)
+            {
+                // Pomijamy sąsiednią krawędź zamykającą cykl
+                if (i == 0 && j == n - 1)
+                    continue;
+
+                int c = path[j];
+                int d = path[j + 1];
+
+                double currentDist = distAB + edges[c][d].distance;
+                double newDist = edges[a][c].distance + edges[b][d].distance;
+
+                if (newDist + 1e-9 < currentDist)
+                {
+                    reverse(path.begin() + i + 1, path.begin() + j + 1);
+                    tourLength -= (currentDist - newDist);
+                    improved = true;
+                    break; // przerywamy wewnętrzną pętlę po modyfikacji
+                }
+            }
+        }
+    }
+}
+
 class Ant
 {
 public:
     vector<int> path;
     double tourLength = 0.0;
 
-    void walkGraph(const vector<vector<Edge>> &edges, int numNodes, int startingNode, mt19937 &rng)
+    void walkGraph(const vector<vector<Edge>> &edges,
+                   const vector<vector<int>> &candidateLists,
+                   int numNodes,
+                   int startingNode,
+                   mt19937 &rng)
     {
         path.clear();
         path.reserve(numNodes + 1);
@@ -89,7 +137,9 @@ public:
             double totalWeight = 0.0;
 
             const auto &row = edges[current];
-            for (int next = 1; next <= numNodes; next++)
+
+            // 1. Najpierw sprawdzamy listę najbliższych sąsiadów (Candidate List)
+            for (int next : candidateLists[current])
             {
                 if (!visited[next])
                 {
@@ -100,7 +150,22 @@ public:
                 }
             }
 
-            // Roulette-wheel selection (losowość ważona)
+            // 2. Jeśli wszyscy bliscy sąsiedzi są już odwiedzeni, przeszukujemy pozostałe wierzchołki
+            if (candidates.empty())
+            {
+                for (int next = 1; next <= numNodes; next++)
+                {
+                    if (!visited[next])
+                    {
+                        double weight = row[next].weight;
+                        candidates.push_back(next);
+                        weights.push_back(weight);
+                        totalWeight += weight;
+                    }
+                }
+            }
+
+            // 3. Roulette-wheel selection (losowość ważona)
             int chosenNode = candidates.back();
             if (totalWeight > 0.0)
             {
@@ -243,7 +308,6 @@ bool loadInstance(const string &filepath, vector<Node> &nodes, int &numNodes)
 double greedyTSP(const vector<vector<Edge>> &edges, int numNodes, vector<int> &greedyTour)
 {
     vector<bool> visited(numNodes + 1, false);
-
     greedyTour.clear();
     greedyTour.reserve(numNodes + 1);
     double totalDistance = 0.0;
@@ -281,26 +345,49 @@ double greedyTSP(const vector<vector<Edge>> &edges, int numNodes, vector<int> &g
     return totalDistance;
 }
 
-void addPheromone(vector<vector<Edge>> &edges, vector<int> &path, double pheromone)
+void addPheromone(vector<vector<Edge>> &edges, const vector<int> &path, double pheromone)
 {
     for (size_t step = 0; step + 1 < path.size(); step++)
     {
         int u = path[step];
         int v = path[step + 1];
-        edges[u][v].pheromonLevel += pheromone;
-        edges[v][u].pheromonLevel += pheromone;
+        double newVal = min(edges[u][v].pheromonLevel + pheromone, parametersConfig.maxPheromone);
+        edges[u][v].pheromonLevel = newVal;
+        edges[v][u].pheromonLevel = newVal;
     }
 }
 
-// Algorytm mrówkowy (ACO)
-double antTSP(vector<vector<Edge>> &edges, int numNodes, double greedyLength, mt19937 &rng, vector<int> &greedyPath, vector<int> &bestPath)
+// Algorytm mrówkowy (ACO + Candidate Lists + 2-opt + MMAS bounds)
+double antTSP(vector<vector<Edge>> &edges, int numNodes, double greedyLength, mt19937 &rng, const vector<int> &greedyPath, vector<int> &bestPath)
 {
     int numAnts = min(numNodes, parametersConfig.maxAnts);
     int numIterations = parametersConfig.numIterations;
     double evaporationRate = parametersConfig.evaporationRate;
     double Q = greedyLength; // skalowanie Q do rzędu wielkości trasy
 
-    // Inicjalizacja początkowego poziomu feromonu i wartości heurystyki (1/d)^greed
+    // Budowa list kandydatów (K najbliższych sąsiadów dla każdego wierzchołka)
+    int kNeighbors = min(numNodes - 1, parametersConfig.candidateListSize);
+    vector<vector<int>> candidateLists(numNodes + 1);
+    for (int i = 1; i <= numNodes; i++)
+    {
+        vector<pair<double, int>> neighbors;
+        neighbors.reserve(numNodes - 1);
+        for (int j = 1; j <= numNodes; j++)
+        {
+            if (i != j)
+            {
+                neighbors.emplace_back(edges[i][j].distance, j);
+            }
+        }
+        partial_sort(neighbors.begin(), neighbors.begin() + kNeighbors, neighbors.end());
+        candidateLists[i].reserve(kNeighbors);
+        for (int k = 0; k < kNeighbors; k++)
+        {
+            candidateLists[i].push_back(neighbors[k].second);
+        }
+    }
+
+    // Inicjalizacja feromonu i heurystyki
     for (int i = 1; i <= numNodes; i++)
     {
         for (int j = 1; j <= numNodes; j++)
@@ -314,11 +401,17 @@ double antTSP(vector<vector<Edge>> &edges, int numNodes, double greedyLength, mt
     }
 
     // rozwiązanie greed: dodajemy feromony na krawędziach trasy zachłannej
-    addPheromone(edges, greedyPath, parametersConfig.greedPhermone);
+    bestPath = greedyPath;
+    double bestLength = greedyLength;
+
+    if (parametersConfig.use2Opt)
+    {
+        twoOpt(bestPath, bestLength, edges);
+    }
+
+    addPheromone(edges, bestPath, parametersConfig.greedPheromone);
 
     vector<Ant> ants(numAnts);
-    bestPath.clear();
-    double bestLength = numeric_limits<double>::infinity();
     uniform_int_distribution<int> startNodeDist(1, numNodes);
 
     for (int iter = 0; iter < numIterations; iter++)
@@ -334,20 +427,39 @@ double antTSP(vector<vector<Edge>> &edges, int numNodes, double greedyLength, mt
             }
         }
 
+        int iterBestIdx = -1;
+        double iterBestLength = numeric_limits<double>::infinity();
+
         // 1. Budowanie tras przez mrówki
         for (int t = 0; t < numAnts; t++)
         {
             int randomNode = startNodeDist(rng);
-            ants[t].walkGraph(edges, numNodes, randomNode, rng);
+            ants[t].walkGraph(edges, candidateLists, numNodes, randomNode, rng);
 
-            if (ants[t].tourLength < bestLength)
+            if (ants[t].tourLength < iterBestLength)
             {
-                bestLength = ants[t].tourLength;
-                bestPath = ants[t].path;
+                iterBestLength = ants[t].tourLength;
+                iterBestIdx = t;
             }
         }
 
-        // 2. Parowanie feromonu
+        // Lokalna poprawa 2-opt dla najlepszej mrówki w danej iteracji
+        if (iterBestIdx != -1)
+        {
+            if (parametersConfig.use2Opt)
+            {
+                twoOpt(ants[iterBestIdx].path, ants[iterBestIdx].tourLength, edges);
+                iterBestLength = ants[iterBestIdx].tourLength;
+            }
+
+            if (iterBestLength < bestLength)
+            {
+                bestLength = iterBestLength;
+                bestPath = ants[iterBestIdx].path;
+            }
+        }
+
+        // 2. Parowanie feromonu z dolnym progiem MMAS
         for (int i = 1; i <= numNodes; i++)
         {
             for (int j = 1; j <= numNodes; j++)
@@ -364,7 +476,6 @@ double antTSP(vector<vector<Edge>> &edges, int numNodes, double greedyLength, mt
         for (int t = 0; t < numAnts; t++)
         {
             double deposit = Q / ants[t].tourLength;
-
             addPheromone(edges, ants[t].path, deposit);
         }
 
